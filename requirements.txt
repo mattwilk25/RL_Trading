@@ -1,0 +1,21 @@
+# Core ML / RL
+stable-baselines3>=2.3.0
+gymnasium>=0.29.0
+torch>=2.1.0
+
+# Data
+polars>=0.20.0
+numpy>=1.26.0
+scipy>=1.12.0
+requests>=2.31.0
+
+# Equity PoC (research/)
+yfinance>=0.2.36
+lightgbm>=4.3.0
+vectorbt>=0.26.0
+pandas>=2.2.0
+
+# Optional — for notebooks
+# jupyter
+# matplotlib
+# seaborn

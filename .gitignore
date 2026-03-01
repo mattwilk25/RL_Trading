@@ -1,0 +1,38 @@
+# Secrets
+.env
+*.env
+
+# Data (large Parquet files)
+research/data/
+data/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb_checkpoints/
+
+# Models (SB3 saves as .zip, scikit-learn as .pkl/.joblib)
+*.pkl
+*.joblib
+*.zip
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+
+# Claude Code local settings
+.claude/

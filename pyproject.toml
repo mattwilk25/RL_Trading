@@ -1,0 +1,49 @@
+[project]
+name = "trading"
+version = "0.1.0"
+description = "Systematic US equities trading system"
+requires-python = ">=3.11"
+
+dependencies = [
+    # Data
+    "polars>=0.20",
+    "pyarrow>=14.0",         # Parquet support for Polars
+    "yfinance>=0.2",          # Free market data for PoC
+    "pandas>=2.0",            # yfinance returns pandas DataFrames
+    # ML
+    "lightgbm>=4.0",
+    "scikit-learn>=1.4",
+    "scipy>=1.12",            # Spearman IC computation
+    "numpy>=1.26",
+    # Utilities
+    "python-dateutil>=2.9",   # relativedelta for walk-forward date arithmetic
+]
+
+[project.optional-dependencies]
+# Production dependencies (add when building the full system)
+prod = [
+    "alpaca-py>=0.21",        # Alpaca broker SDK
+    "polygon-api-client>=1.12",
+    "httpx>=0.27",            # Telegram bot HTTP calls
+    "pydantic>=2.0",
+    "pydantic-settings>=2.0",
+    "numba>=0.59",            # JIT compilation for hot loops
+]
+# Notebook/visualization
+dev = [
+    "jupyter>=1.0",
+    "matplotlib>=3.8",
+    "seaborn>=0.13",
+    "ipykernel>=6.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

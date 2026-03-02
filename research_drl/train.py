@@ -50,7 +50,7 @@ import numpy as np
 import polars as pl
 from scipy.stats import linregress
 from stable_baselines3 import PPO
-from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
+from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecNormalize
 
 from env import CryptoTradingEnv, MultiSymbolEnv
 
@@ -159,21 +159,31 @@ def make_vec_env_parallel(
     df: pl.DataFrame,
     n_envs: int = 8,
     training: bool = True,
+    norm_reward: bool = True,
+    gamma: float = 0.999,
     **env_kwargs,
-):
+) -> VecNormalize:
     """
-    Create a vectorised environment for training.
+    Create a normalised vectorised environment for training.
 
-    Uses SubprocVecEnv when n_envs > 1 (true parallelism, one process per env).
-    Falls back to DummyVecEnv for n_envs=1 (single-threaded, easier to debug).
+    Wraps SubprocVecEnv (or DummyVecEnv for n_envs=1) with VecNormalize:
+      - norm_obs=False   : env already normalises features to [-3, 3] internally
+      - norm_reward=True : divides rewards by running std → stable PPO gradients
+      - clip_reward=10   : prevents reward outliers from destabilising training
 
     On Windows: SubprocVecEnv uses 'spawn' start method by default (safe).
-    On Linux/macOS: uses platform default (also 'spawn' on macOS Python 3.8+).
     """
     env_fns = [_make_env_fn(df, training=training, **env_kwargs) for _ in range(n_envs)]
-    if n_envs > 1:
-        return SubprocVecEnv(env_fns)
-    return DummyVecEnv(env_fns)
+    base_env = SubprocVecEnv(env_fns) if n_envs > 1 else DummyVecEnv(env_fns)
+    if norm_reward:
+        return VecNormalize(
+            base_env,
+            norm_obs=False,      # obs already normalised in CryptoTradingEnv
+            norm_reward=True,
+            clip_reward=10.0,
+            gamma=gamma,
+        )
+    return base_env
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +198,53 @@ def linear_ent_schedule(start: float = 0.01, end: float = 0.001):
     def schedule(progress_remaining: float) -> float:
         return end + (start - end) * progress_remaining
     return schedule
+
+
+# ---------------------------------------------------------------------------
+# Baselines
+# ---------------------------------------------------------------------------
+
+def baseline_buy_hold(df: pl.DataFrame) -> float:
+    """Buy-and-hold return for the full validation slice."""
+    prices = df["close"].to_numpy()
+    return float(prices[-1] / prices[0] - 1.0)
+
+
+def baseline_sma_crossover(df: pl.DataFrame, fast: int = 5, slow: int = 20) -> float:
+    """
+    Simple SMA crossover: Long when fast_SMA > slow_SMA, else Flat.
+    Fees modelled at ROUND_TRIP_COST on each entry/exit.
+    Returns total net return over the full validation slice.
+    """
+    prices = df["close"].to_numpy(dtype=float)
+    n = len(prices)
+    if n < slow + 1:
+        return 0.0
+
+    # Compute SMAs using convolution (no lookahead — bar t uses bars t-window..t)
+    def sma(arr, w):
+        return np.convolve(arr, np.ones(w) / w, mode="valid")
+
+    fast_sma = sma(prices, fast)
+    slow_sma = sma(prices, slow)
+    # Align arrays: slow_sma[i] covers prices[slow-1+i], fast_sma starts at fast-1
+    # After convolution, slow_sma is shorter; align to the same end
+    min_len = min(len(fast_sma), len(slow_sma))
+    fast_sma = fast_sma[-min_len:]
+    slow_sma = slow_sma[-min_len:]
+    aligned_prices = prices[-(min_len + 1):]
+
+    positions = np.where(fast_sma > slow_sma, 1.0, 0.0)
+    bar_rets   = np.diff(aligned_prices) / aligned_prices[:-1]
+    pos_cut    = positions[:len(bar_rets)]
+
+    # Fee on each position change
+    pos_changes = np.abs(np.diff(np.concatenate([[0.0], pos_cut])))
+    from env import ROUND_TRIP_COST
+    fees = pos_changes * ROUND_TRIP_COST
+
+    net_rets = pos_cut * bar_rets - fees[:len(bar_rets)]
+    return float(np.prod(1.0 + net_rets) - 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -285,9 +342,11 @@ def evaluate_agent(
     total_actions = sum(action_counts.values()) or 1
     action_dist   = {k: v / total_actions for k, v in action_counts.items()}
     returns_arr   = np.array(all_returns)
+    pf_arr        = np.array([min(p, 10.0) for p in all_pf])
 
-    # Cap profit factor at 10 to prevent inf from distorting averages
-    pf_arr  = np.array([min(p, 10.0) for p in all_pf])
+    # Baselines — computed once over the full val slice (first symbol used)
+    bh_ret  = baseline_buy_hold(val_dfs[0])
+    sma_ret = baseline_sma_crossover(val_dfs[0])
 
     return {
         "n_episodes":              len(all_returns),
@@ -303,6 +362,9 @@ def evaluate_agent(
         "action_short_pct":        action_dist[0] * 100,
         "action_flat_pct":         action_dist[1] * 100,
         "action_long_pct":         action_dist[2] * 100,
+        # Baselines (reality check — agent must beat these)
+        "baseline_buy_hold_pct":   bh_ret  * 100,
+        "baseline_sma_pct":        sma_ret * 100,
     }
 
 
@@ -349,6 +411,13 @@ def print_fold_results(
     print(f"    Equity R²:         {metrics['equity_r2']:.3f}  (target: > 0.5)")
     print(f"    Actions (S/F/L):   {metrics['action_short_pct']:.1f}% / "
           f"{metrics['action_flat_pct']:.1f}% / {metrics['action_long_pct']:.1f}%")
+    bh  = metrics.get("baseline_buy_hold_pct", 0.0)
+    sma = metrics.get("baseline_sma_pct", 0.0)
+    agent = metrics["mean_return_pct"]
+    beat_bh  = "✓" if agent > bh  else "✗"
+    beat_sma = "✓" if agent > sma else "✗"
+    print(f"    vs Buy-and-Hold:   agent {agent:+.1f}%  vs  B&H {bh:+.1f}%  {beat_bh}")
+    print(f"    vs SMA crossover:  agent {agent:+.1f}%  vs  SMA {sma:+.1f}%  {beat_sma}")
 
 
 def print_aggregate_results(fold_results: list[dict]):
@@ -445,28 +514,35 @@ def run_walk_forward(
             print(f"  Skipping fold {fold_idx} — insufficient training data")
             continue
 
-        # Build vectorised training environment
-        # Use the single-symbol DataFrame directly (LINKUSDT-only workflow)
+        # Build normalised vectorised training environment
         train_df = train_dfs[0]
-        print(f"  Building {n_envs}× parallel envs...")
-        vec_env = make_vec_env_parallel(train_df, n_envs=n_envs, training=True, **env_kwargs)
+        print(f"  Building {n_envs}× parallel envs (VecNormalize reward)...")
+        vec_env = make_vec_env_parallel(
+            train_df, n_envs=n_envs, training=True,
+            norm_reward=True, gamma=ppo_kwargs.get("gamma", 0.999),
+            **env_kwargs,
+        )
 
         # Train PPO
-        print(f"  Training PPO for {n_timesteps:,} timesteps (effective: {n_timesteps:,} across {n_envs} envs)...")
+        print(f"  Training PPO for {n_timesteps:,} timesteps across {n_envs} envs...")
         model = PPO("MlpPolicy", vec_env, device=device, **ppo_kwargs)
         model.learn(total_timesteps=n_timesteps)
-        vec_env.close()
 
-        # Evaluate on held-out validation data
+        # Evaluate on held-out validation data (raw env, no VecNormalize needed —
+        # obs already normalised internally; we measure raw capital, not scaled reward)
         print(f"  Evaluating on validation ({val_start.date()} → {val_end.date()})...")
         metrics = evaluate_agent(model, val_dfs)
         print_fold_results(fold_idx, train_end, val_start, val_end, metrics)
         fold_results.append(metrics)
 
         MODELS_DIR.mkdir(exist_ok=True)
-        fold_path = MODELS_DIR / f"ppo_fold{fold_idx}"
+        fold_path   = MODELS_DIR / f"ppo_fold{fold_idx}"
+        vnorm_path  = MODELS_DIR / f"vecnorm_fold{fold_idx}.pkl"
         model.save(str(fold_path))
+        vec_env.save(str(vnorm_path))   # save normaliser stats alongside model
+        vec_env.close()
         print(f"  Fold model saved to {fold_path}.zip")
+        print(f"  VecNormalize saved to {vnorm_path}")
 
     print_aggregate_results(fold_results)
     return fold_results
@@ -487,9 +563,10 @@ def train_final_model(
     ppo_kwargs = dict(PPO_KWARGS)
     ppo_kwargs["ent_coef"] = linear_ent_schedule(0.01, 0.001)
 
-    vec_env = make_vec_env_parallel(train_df, n_envs=n_envs, training=True)
+    vec_env = make_vec_env_parallel(train_df, n_envs=n_envs, training=True, norm_reward=True)
     model   = PPO("MlpPolicy", vec_env, device=device, **ppo_kwargs)
     model.learn(total_timesteps=n_timesteps)
+    vec_env.save(str(MODELS_DIR / "vecnorm_final.pkl"))
     vec_env.close()
 
     MODELS_DIR.mkdir(exist_ok=True)

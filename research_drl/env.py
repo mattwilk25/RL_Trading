@@ -4,42 +4,46 @@ env.py — Gymnasium trading environment for DRL on crypto LOB data.
 Framing:
     State  → N-bar lookback of normalized microstructure + macro + technical features
     Action → Discrete(3): {0=Short, 1=Flat, 2=Long}
-    Reward → Ruthless reward: ΔPnL − transaction_cost − step_penalty − λ·r_t²
+    Reward → Differential Sharpe Ratio (DSR) — directly optimises Sharpe ratio
 
 Action mapping (action - 1):
     0 → position = -1  (Short)
     1 → position =  0  (Flat / close)
     2 → position = +1  (Long)
 
-Reward breakdown:
-    ΔPnL_t           Change in mark-to-market value this step (position × bar_return)
-    transaction_cost  ROUND_TRIP_COST (0.11%) on the bar a fill executes
-    step_penalty      STEP_CHANGE_PENALTY (0.005%) on any position change
-                      (penalises the *decision* to trade, independent of fees)
-    λ·r_t²            Variance penalty on current bar return²
-                      (dampens volatility, encourages Sharpe-like behaviour)
-    × REWARD_SCALE    Scales raw returns (~1e-4) to a PPO-learnable range
+Reward — Differential Sharpe Ratio (Moody & Saffell, 1999):
+    Net return first: r_net = ΔPnL − transaction_cost − step_penalty
+
+    Online EMA statistics (adaptation rate η = ETA):
+        A_t = A_{t-1} + η·(r_net − A_{t-1})     (EMA of returns)
+        B_t = B_{t-1} + η·(r_net² − B_{t-1})    (EMA of returns²)
+
+    DSR = (B_{t-1}·(r_net − A_{t-1}) − 0.5·A_{t-1}·(r_net² − B_{t-1}))
+          ─────────────────────────────────────────────────────────────────
+                         (B_{t-1} − A_{t-1}²)^{3/2}
+
+    This is the marginal contribution of r_net to the overall Sharpe ratio.
+    Positive DSR → this trade/hold improved Sharpe. Negative → degraded it.
+    Falls back to raw r_net when variance hasn't built up (< 100 bars warm-up).
 
 Execution model — "Maker-Bias":
     - New positions (from flat): limit order posted at decision-bar close.
       Fill only if the market comes to us (low ≤ posted for long,
-      high ≥ posted for short). This simulates maker queue priority.
-      Fee: MAKER_FEE (0.02%) per leg.
+      high ≥ posted for short). Fee: MAKER_FEE (0.02%) per leg.
     - Closes and reversals: always fill (market order semantics).
       Fee: TAKER_FEE (0.055%) per leg.
     - Slippage on non-maker fills: SLIPPAGE_FRAC = 3 bps per side.
     - Latency: 1-bar delay before fill attempt (default).
-    - Cooldown: COOLDOWN_STEPS bars after any fill where new orders are blocked.
-      This prevents 15-second noise chasing (4 bars = 1 minute).
+    - Cooldown: COOLDOWN_STEPS bars after any fill where new orders are blocked
+      (prevents 15-second noise chasing; 4 bars = 1 minute at 15s).
 
-Feature sets:
-    LOB_CORE_FEATURES  True order-book features from lob_pull.py (best IC)
-    MACRO_FEATURES     BTC correlation + technical from enrich_lob.py
-    OHLCV_CORE_FEATURES  Fallback proxies when only OHLCV data is available
+Feature sets (auto-detected from df.columns at init):
+    LOB_CORE_FEATURES   True order-book features from lob_pull.py (9 cols)
+    MACRO_FEATURES      BTC, RSI, VWAP, ATR, temporal from enrich_lob.py (7 cols)
+    OHLCV_CORE_FEATURES Fallback proxies for OHLCV-only data
 
-    The env auto-detects which columns are present in the DataFrame at init.
-    Pure LOB (9 features)     → obs_dim = 20×9+2   = 182
-    Enriched LOB (15 features) → obs_dim = 20×15+2  = 302
+    Pure LOB  (9 feat):  obs_dim = 60×9+2   = 542
+    Enriched  (16 feat): obs_dim = 60×16+2  = 962
 
 Usage:
     from env import CryptoTradingEnv
@@ -80,6 +84,7 @@ MACRO_FEATURES = [
     "btc_5m_ret",      # BTC 5-minute return — short-horizon macro momentum
     "rsi_14",          # RSI-14 on LINK 15s close — momentum / reversion signal
     "dist_vwap",       # (close − VWAP) / VWAP — intraday mean-reversion anchor
+    "atr_14_norm",     # ATR-14 / close — normalised volatility (how noisy is now?)
     "sin_hour",        # sin(2π × hour / 24) — time-of-day cyclical encoding
     "cos_hour",        # cos(2π × hour / 24)
 ]
@@ -120,13 +125,15 @@ STEP_CHANGE_PENALTY = 0.00005   # 0.5 bps per trade decision
 # ---------------------------------------------------------------------------
 # Environment defaults
 # ---------------------------------------------------------------------------
-LOOKBACK       = 20    # bars in observation window — 5 min context at 15s bars
+LOOKBACK       = 60    # bars in observation window — 15 min context at 15s bars
 EPISODE_LEN    = 960   # steps per episode — 4 hours at 15s bars (4 × 3600 / 15)
 COOLDOWN_STEPS = 4     # bars blocked after any fill — 1 min at 15s
 
-# Reward hyperparameters
-LAMBDA_VAR    = 0.1    # variance penalty coefficient on bar_return²
-REWARD_SCALE  = 1000.0 # scale raw returns (~1e-4) to PPO-learnable range
+# Differential Sharpe Ratio (DSR) reward parameters
+# ETA controls the EMA memory window: ETA=0.01 ≈ 100-bar (~25 min) memory
+ETA            = 0.01
+DSR_SCALE      = 100.0  # scale clipped DSR (dimensionless) to PPO-learnable range
+REWARD_SCALE   = 1000.0 # fallback scale for raw returns (used before DSR warms up)
 
 # Slippage for non-maker (market order / close) fills
 SLIPPAGE_FRAC = 0.0003  # 3 bps per side
@@ -138,14 +145,13 @@ class CryptoTradingEnv(gym.Env):
     ----------
     df               : Polars DataFrame with datetime, close, high, low, and feature columns.
     feature_cols     : Feature columns to use. Default: auto-detect from CORE_FEATURES ∩ df.columns.
-    lookback         : Bars in each observation window.
+    lookback         : Bars in each observation window (default: 60 = 15 min at 15s).
     episode_len      : Steps per episode.
     initial_capital  : Starting portfolio value.
-    cost_pct         : Round-trip cost fraction used in reward (default: ROUND_TRIP_COST).
-    lambda_var       : Coefficient on variance penalty (bar_return²).
     latency_bars     : Bars between decision and fill attempt (default: 1).
     training         : True → random episode start; False → sequential from beginning.
     cooldown_steps   : Bars after any fill where new orders are blocked (default: 4).
+    eta              : DSR adaptation rate. ETA=0.01 → ~100-bar EMA memory.
     """
 
     metadata = {"render_modes": []}
@@ -153,15 +159,14 @@ class CryptoTradingEnv(gym.Env):
     def __init__(
         self,
         df,
-        feature_cols:   list[str] | None = None,
-        lookback:       int   = LOOKBACK,
-        episode_len:    int   = EPISODE_LEN,
+        feature_cols:    list[str] | None = None,
+        lookback:        int   = LOOKBACK,
+        episode_len:     int   = EPISODE_LEN,
         initial_capital: float = 10_000.0,
-        cost_pct:       float = ROUND_TRIP_COST,
-        lambda_var:     float = LAMBDA_VAR,
-        latency_bars:   int   = 1,
-        training:       bool  = True,
-        cooldown_steps: int   = COOLDOWN_STEPS,
+        latency_bars:    int   = 1,
+        training:        bool  = True,
+        cooldown_steps:  int   = COOLDOWN_STEPS,
+        eta:             float = ETA,
     ):
         super().__init__()
 
@@ -169,11 +174,10 @@ class CryptoTradingEnv(gym.Env):
         self.lookback        = lookback
         self.episode_len     = episode_len
         self.initial_capital = initial_capital
-        self.cost_pct        = cost_pct
-        self.lambda_var      = lambda_var
         self.latency_bars    = latency_bars
         self.training        = training
         self.cooldown_steps  = cooldown_steps
+        self.eta             = eta
 
         # Fast numpy arrays for bar-by-bar access
         self.closes  = df["close"].to_numpy().astype(np.float64)
@@ -214,6 +218,10 @@ class CryptoTradingEnv(gym.Env):
         self._pending_countdown  = 0
         self._cooldown_remaining = 0       # bars until next order is allowed
         self._episode_start      = 0
+        # DSR online statistics (EMA of returns and returns²)
+        self._dsr_A              = 0.0     # EMA of net returns
+        self._dsr_B              = 0.0     # EMA of net returns²
+        self._dsr_warmup         = 0       # step counter — DSR needs ≥ 1/ETA steps
 
     # ================================================================
     # Gymnasium API
@@ -229,7 +237,10 @@ class CryptoTradingEnv(gym.Env):
         self._pending_action     = None
         self._pending_countdown  = 0
         self._cooldown_remaining = 0
-        self._step = 0
+        self._step               = 0
+        self._dsr_A              = 0.0
+        self._dsr_B              = 0.0
+        self._dsr_warmup         = 0
 
         max_start = self.n_bars - self.episode_len - self.lookback - self.latency_bars - 2
         if max_start <= self.lookback:
@@ -284,18 +295,33 @@ class CryptoTradingEnv(gym.Env):
         current_price = self.closes[self._bar]
         prev_price    = self.closes[self._bar - 1]
 
-        # ── 4. Ruthless reward ───────────────────────────────────────
-        bar_ret  = current_price / prev_price - 1.0
+        # ── 4. Differential Sharpe Ratio reward ─────────────────────
+        bar_ret   = current_price / prev_price - 1.0
         delta_pnl = self._position * bar_ret
 
-        # Real transaction cost (reward signal, not inflated)
+        # Net return after realistic costs (this is what DSR optimises)
         transaction_cost = ROUND_TRIP_COST     if fill_price is not None else 0.0
         step_penalty     = STEP_CHANGE_PENALTY if fill_price is not None else 0.0
-        # Variance penalty on current bar return² (outside REWARD_SCALE)
-        variance_penalty = self.lambda_var * (bar_ret ** 2)
+        r_net = delta_pnl - transaction_cost - step_penalty
 
-        reward = (delta_pnl - transaction_cost - step_penalty) * REWARD_SCALE
-        reward -= variance_penalty
+        # Update online EMA statistics
+        self._dsr_A += self.eta * (r_net - self._dsr_A)
+        self._dsr_B += self.eta * (r_net ** 2 - self._dsr_B)
+        self._dsr_warmup += 1
+
+        # DSR: marginal Sharpe contribution of r_net
+        # Requires enough variance to have built up (warm-up guard)
+        dsr_var = self._dsr_B - self._dsr_A ** 2
+        if self._dsr_warmup >= int(1 / self.eta) and dsr_var > 1e-12:
+            dsr_num = (
+                self._dsr_B * (r_net - self._dsr_A)
+                - 0.5 * self._dsr_A * (r_net ** 2 - self._dsr_B)
+            )
+            dsr = dsr_num / (dsr_var ** 1.5)
+            reward = float(np.clip(dsr, -3.0, 3.0)) * DSR_SCALE
+        else:
+            # Fallback: raw net return until DSR has enough history
+            reward = r_net * REWARD_SCALE
 
         # ── 5. Capital mark-to-market ────────────────────────────────
         self._capital *= (1.0 + delta_pnl)

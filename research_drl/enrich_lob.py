@@ -175,6 +175,17 @@ def add_enrichment_features(df: pl.DataFrame, btc_features: pl.DataFrame) -> pl.
         ((pl.col("close") - pl.col("vwap")) / (pl.col("vwap") + 1e-10)).alias("dist_vwap"),
     ]).drop(["_sess", "_tp_vol"])
 
+    # -- ATR-14 normalised (14-bar EWM of intrabar range, scaled by close) --
+    # At 15s, (high - low) ≈ intrabar price movement + spread noise.
+    # ATR-14 = ~3.5 min volatility proxy; normalised by close removes price level.
+    df = df.with_columns([
+        (pl.col("high") - pl.col("low")).alias("_hl_range"),
+    ]).with_columns([
+        pl.col("_hl_range").ewm_mean(span=14).alias("_atr_14"),
+    ]).with_columns([
+        (pl.col("_atr_14") / (pl.col("close") + 1e-10)).alias("atr_14_norm"),
+    ]).drop(["_hl_range", "_atr_14"])
+
     # -- Time-of-day encoding (24-hour cycle) --
     df = df.with_columns([
         (
@@ -218,7 +229,7 @@ def enrich(input_path: Path, output_path: Path) -> None:
     df = add_enrichment_features(df, btc_features)
 
     # Drop rows with nulls in new columns (RSI needs 14 bars; BTC join may miss edges)
-    new_cols = ["btc_1m_ret", "btc_5m_ret", "rsi_14", "dist_vwap", "sin_hour", "cos_hour"]
+    new_cols = ["btc_1m_ret", "btc_5m_ret", "rsi_14", "dist_vwap", "atr_14_norm", "sin_hour", "cos_hour"]
     n_before = len(df)
     df = df.drop_nulls(new_cols)
     n_dropped = n_before - len(df)

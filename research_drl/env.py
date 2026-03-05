@@ -32,7 +32,7 @@ Execution model — "Maker-Bias":
       high ≥ posted for short). Fee: MAKER_FEE (0.02%) per leg.
     - Closes and reversals: always fill (market order semantics).
       Fee: TAKER_FEE (0.055%) per leg.
-    - Slippage on non-maker fills: SLIPPAGE_FRAC = 3 bps per side.
+    - Slippage on non-maker fills: SLIPPAGE_FRAC = 10 bps per side (pessimistic model).
     - Latency: 1-bar delay before fill attempt (default).
     - Cooldown: COOLDOWN_STEPS bars after any fill where new orders are blocked
       (prevents 15-second noise chasing; 4 bars = 1 minute at 15s).
@@ -43,7 +43,7 @@ Feature sets (auto-detected from df.columns at init):
     OHLCV_CORE_FEATURES Fallback proxies for OHLCV-only data
 
     Pure LOB  (9 feat):  obs_dim = 60×9+2   = 542
-    Enriched  (16 feat): obs_dim = 60×16+2  = 962
+    Enriched  (17 feat): obs_dim = 60×17+2  = 1022
 
 Usage:
     from env import CryptoTradingEnv
@@ -85,6 +85,7 @@ MACRO_FEATURES = [
     "rsi_14",          # RSI-14 on LINK 15s close — momentum / reversion signal
     "dist_vwap",       # (close − VWAP) / VWAP — intraday mean-reversion anchor
     "atr_14_norm",     # ATR-14 / close — normalised volatility (how noisy is now?)
+    "vol_adj_ticks",   # n_ticks / vol_20 — activity intensity relative to vol regime
     "sin_hour",        # sin(2π × hour / 24) — time-of-day cyclical encoding
     "cos_hour",        # cos(2π × hour / 24)
 ]
@@ -136,7 +137,9 @@ DSR_SCALE      = 100.0  # scale clipped DSR (dimensionless) to PPO-learnable ran
 REWARD_SCALE   = 1000.0 # fallback scale for raw returns (used before DSR warms up)
 
 # Slippage for non-maker (market order / close) fills
-SLIPPAGE_FRAC = 0.0003  # 3 bps per side
+# 10 bps per side = pessimistic model for mid-cap perps at 15s bars.
+# Covers price impact + spread crossing on a ~$50k position in LINK.
+SLIPPAGE_FRAC = 0.0010  # 10 bps per side
 
 
 class CryptoTradingEnv(gym.Env):
@@ -152,6 +155,9 @@ class CryptoTradingEnv(gym.Env):
     training         : True → random episode start; False → sequential from beginning.
     cooldown_steps   : Bars after any fill where new orders are blocked (default: 4).
     eta              : DSR adaptation rate. ETA=0.01 → ~100-bar EMA memory.
+    obs_noise_std    : Std of Gaussian noise added to observations during training.
+                       Adversarial regularisation — prevents memorising exact patterns.
+                       Applied only when training=True. Default: 0.005 (~0.2% of [-3,3]).
     """
 
     metadata = {"render_modes": []}
@@ -167,6 +173,7 @@ class CryptoTradingEnv(gym.Env):
         training:        bool  = True,
         cooldown_steps:  int   = COOLDOWN_STEPS,
         eta:             float = ETA,
+        obs_noise_std:   float = 0.005,
     ):
         super().__init__()
 
@@ -178,6 +185,7 @@ class CryptoTradingEnv(gym.Env):
         self.training        = training
         self.cooldown_steps  = cooldown_steps
         self.eta             = eta
+        self.obs_noise_std   = obs_noise_std
 
         # Fast numpy arrays for bar-by-bar access
         self.closes  = df["close"].to_numpy().astype(np.float64)
@@ -426,9 +434,21 @@ class CryptoTradingEnv(gym.Env):
         self._position = new_position
 
     def _get_obs(self) -> np.ndarray:
-        """Flat observation: [lookback × n_features | position | upnl]."""
+        """
+        Flat observation: [lookback × n_features | position | upnl].
+
+        During training, Gaussian noise (std=obs_noise_std) is added to the feature
+        window before flattening. This acts as adversarial regularisation: the agent
+        cannot memorise exact feature sequences and must learn robust patterns.
+        Noise is NOT added to the position/upnl context variables.
+        """
         window = self.features[self._bar - self.lookback: self._bar]
-        flat   = window.flatten()
+
+        if self.training and self.obs_noise_std > 0.0:
+            noise = np.random.normal(0.0, self.obs_noise_std, window.shape).astype(np.float32)
+            flat  = (window + noise).flatten()
+        else:
+            flat = window.flatten()
 
         upnl = 0.0
         if self._position != 0 and self._entry_price > 0:

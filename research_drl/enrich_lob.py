@@ -2,12 +2,14 @@
 enrich_lob.py — Add macro context features to an existing LOB parquet.
 
 Downloads BTC 1m OHLCV from Binance Data Vision klines and computes:
-    btc_1m_ret   BTC 1-minute log return (immediate macro momentum)
-    btc_5m_ret   BTC 5-minute log return (short-horizon macro momentum)
-    rsi_14       RSI-14 on LINK 15s close (SMA method, ~3.5 min)
-    dist_vwap    Distance from daily session VWAP (mean-reversion anchor)
-    sin_hour     sin(2π × hour / 24) — time-of-day encoding
-    cos_hour     cos(2π × hour / 24) — time-of-day encoding
+    btc_1m_ret     BTC 1-minute log return (immediate macro momentum)
+    btc_5m_ret     BTC 5-minute log return (short-horizon macro momentum)
+    rsi_14         RSI-14 on LINK 15s close (SMA method, ~3.5 min)
+    dist_vwap      Distance from daily session VWAP (mean-reversion anchor)
+    atr_14_norm    ATR-14 / close — normalised intrabar volatility
+    vol_adj_ticks  n_ticks / vol_20 — activity intensity vs vol regime (exotic OFI proxy)
+    sin_hour       sin(2π × hour / 24) — time-of-day encoding
+    cos_hour       cos(2π × hour / 24) — time-of-day encoding
 
 Rationale:
     The 15s LOB features capture micro-structure. But the agent also needs
@@ -186,6 +188,14 @@ def add_enrichment_features(df: pl.DataFrame, btc_features: pl.DataFrame) -> pl.
         (pl.col("_atr_14") / (pl.col("close") + 1e-10)).alias("atr_14_norm"),
     ]).drop(["_hl_range", "_atr_14"])
 
+    # -- Volatility-adjusted tick count (exotic OFI-style feature) --
+    # n_ticks / vol_20 captures activity intensity relative to the vol regime.
+    # Spike in ticks during a quiet vol period → genuine order flow surge (high signal).
+    # Same tick count during high vol → noise (normalised down by vol).
+    df = df.with_columns([
+        (pl.col("n_ticks") / (pl.col("vol_20") + 1e-10)).alias("vol_adj_ticks"),
+    ])
+
     # -- Time-of-day encoding (24-hour cycle) --
     df = df.with_columns([
         (
@@ -229,7 +239,7 @@ def enrich(input_path: Path, output_path: Path) -> None:
     df = add_enrichment_features(df, btc_features)
 
     # Drop rows with nulls in new columns (RSI needs 14 bars; BTC join may miss edges)
-    new_cols = ["btc_1m_ret", "btc_5m_ret", "rsi_14", "dist_vwap", "atr_14_norm", "sin_hour", "cos_hour"]
+    new_cols = ["btc_1m_ret", "btc_5m_ret", "rsi_14", "dist_vwap", "atr_14_norm", "vol_adj_ticks", "sin_hour", "cos_hour"]
     n_before = len(df)
     df = df.drop_nulls(new_cols)
     n_dropped = n_before - len(df)
